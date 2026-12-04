@@ -76,6 +76,35 @@ On first install it copies `CF_TEAM_DOMAIN`, `ADMIN_EMAILS` and `ANTHROPIC_API_K
 
 Port **8769**. The others are Dinner Log 8765, wish list 8766, Cookbooks 8767 and Roasted 8768. To use another port, run `LUNCH_PORT=… sh setup-lunch.sh` the first time.
 
+## Deployed on every merge (optional)
+`deploy/app.toml` is the manifest for [ha-deploy](https://github.com/SDNick484/ha-deploy)'s release mode, which deploys every merge to `main` whose checks passed, and puts the previous release back if the new one does not come up reporting its commit on `/healthz`. It builds each commit as an unprivileged user with `deploy/build.sh` (`app.py`, `static`, and `ops`, with no venv: the app runs on Alpine's gunicorn and Python packages), installs it as `/opt/lunch/releases/<sha>`, and points `/opt/lunch/current` at it. The init script (`deploy/lunch.initd`) runs from `current` when it exists and from `/opt/lunch` otherwise, so a host moves from the installer to release mode without a reinstall. `/var/lib/lunch` and `/etc/conf.d/lunch` are never touched by a deploy, except that the data is snapshotted first and restored if the release has to be rolled back.
+
+`/healthz` answers without a login, and reports the deployed commit: `{"ok": true, "places": 12, "commit": "<40 character SHA>"}`. `commit` is `null` when the app was not installed from a clean git checkout.
+
+On the deploy host, as root, after the installer has been run at some point (it creates the user, the settings, and the service). The project's line in ha-deploy's registry, with your own checkout path:
+```
+where-to-eat name="Where to Eat" mode=release repo=SDNick484/where-to-eat src=/srv/apps/where-to-eat dest=/opt/lunch service=lunch user=lunch health=http://127.0.0.1:8769/healthz checks="test,release"
+```
+Then, once:
+```sh
+vim /etc/ha-deploy/projects.conf      # the line above
+su -s /bin/sh deploy -c 'ha-deploy check'
+rc-service ha-deploy reload
+su -s /bin/sh deploy -c 'git -C /srv/apps/where-to-eat pull --ff-only'
+su -s /bin/sh deploy -c 'ha-deploy adopt where-to-eat --sha "$(git -C /srv/apps/where-to-eat rev-parse HEAD)"'
+```
+`adopt` builds the first release, replaces `/etc/init.d/lunch` with the tracked script (it saves the old one first), switches, restarts, and checks `/healthz`. From then on every green merge is deployed without the installer.
+
+The nightly backup job (`/etc/periodic/daily/lunch-backup`) runs as root, so it is not part of a release: it is still installed by the installer and is **not** updated by a deploy. After a change to `ops/lunch-backup`, run the installer again. On an adopted host the installer leaves `/opt/lunch`, the init script, and the running service alone, and only adds missing settings, the health check entry, and the backup job.
+
+The plain install's files stay in `/opt/lunch` beside `releases` and `current`. Once the app has run from `current` for a while, remove them (everything except those two), and restart to see that nothing needed them:
+```sh
+find /opt/lunch -mindepth 1 -maxdepth 1 ! -name releases ! -name current -exec rm -rf {} +
+rc-service lunch restart
+wget -qO- http://127.0.0.1:8769/healthz
+```
+The CI `release` job (`deploy/rehearse.sh`) runs all of this with the real deployer in an `alpine:3.24` container: the installer, the adoption, a deploy of a second commit, a deploy of a commit that cannot start (which must end with the previous release running again), the cleanup, and the installer once more.
+
 ## Cloudflare (same setup as Cookbooks and Roasted)
 1. **Tunnel → Public hostname**: `lunch.nickandrade.com` → `http://<CT 210 IP>:8769`, on the same tunnel as the other apps.
 2. **Access → Applications → Add → Self-hosted**:
@@ -140,7 +169,7 @@ python3 app.py                      # http://localhost:8769/admin, data in ./dat
 ```
 Every change has to pass the verification gate, which CI also runs on each pull request:
 ```sh
-python -m pytest -q tests && node --check static/app.js && node --check static/sw.js && sh -n ops/lunch-backup installer/build.sh installer/setup-head.sh
+python -m pytest -q tests && node --check static/app.js && node --check static/sw.js && sh -n ops/lunch-backup installer/build.sh installer/setup-head.sh deploy/build.sh deploy/rehearse.sh deploy/lunch.initd
 ```
 Rules for agents and contributors are in `AGENTS.md`.
 
