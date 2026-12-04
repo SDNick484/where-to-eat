@@ -4,6 +4,10 @@
 # Re-runnable: upgrades the app in place; never touches existing data, and only *adds*
 # missing settings to existing config files.
 #
+# On a host where ha-deploy's release mode deploys the app (/opt/lunch/current exists) it leaves
+# the app, the init script, and the running service alone, and only adds missing settings and the
+# nightly backup job.
+#
 #   sh setup-lunch.sh               install / upgrade
 #   LUNCH_PORT=8769 sh setup-lunch.sh
 #   sh setup-lunch.sh --uninstall   remove app + service (keeps /var/lib/lunch and backups)
@@ -28,15 +32,23 @@ if [ "${1:-}" = "--uninstall" ]; then
   exit 0
 fi
 
+# Under ha-deploy's release mode (deploy/app.toml) the code is /opt/lunch/releases/<sha>, with
+# /opt/lunch/current pointing at the running one. This installer then leaves /opt/lunch, the
+# init script, and the running service alone: it only adds missing settings and the backup job.
+RELEASE=0
+if [ -e "$APP_DIR/current" ] || [ -L "$APP_DIR/current" ]; then RELEASE=1; fi
+
 # an existing install keeps its port
 [ -f "$CONF" ] && PORT=$(sed -n 's/^PORT=//p' "$CONF" | head -n1) && PORT=${PORT:-8769}
 
 echo "==> Installing packages"
 apk add --no-cache python3 py3-flask py3-gunicorn py3-pillow py3-jwt py3-cryptography sqlite >/dev/null
 
-[ -x /etc/init.d/lunch ] && rc-service lunch stop >/dev/null 2>&1 || true
-if netstat -ltn 2>/dev/null | awk '{print $4}' | grep -q ":$PORT\$"; then
-  echo "Port $PORT is already in use by something else. Re-run with LUNCH_PORT=<free port>."; exit 1
+if [ "$RELEASE" = 0 ]; then
+  [ -x /etc/init.d/lunch ] && rc-service lunch stop >/dev/null 2>&1 || true
+  if netstat -ltn 2>/dev/null | awk '{print $4}' | grep -q ":$PORT\$"; then
+    echo "Port $PORT is already in use by something else. Re-run with LUNCH_PORT=<free port>."; exit 1
+  fi
 fi
 
 echo "==> Creating user and folders"
@@ -47,13 +59,21 @@ if ! id "$SVC_USER" >/dev/null 2>&1; then
 fi
 mkdir -p "$APP_DIR" "$DATA_DIR/photos" /var/backups/ct210
 
-echo "==> Unpacking app"
 TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
 sed -n '/^__PAYLOAD_BELOW__$/,$p' "$0" | tail -n +2 | base64 -d | tar xz -C "$TMP"
-rm -rf "$APP_DIR.new" && mv "$TMP/lunch" "$APP_DIR.new"
-rm -rf "$APP_DIR.old"; [ -d "$APP_DIR" ] && mv "$APP_DIR" "$APP_DIR.old"
-mv "$APP_DIR.new" "$APP_DIR"; rm -rf "$APP_DIR.old" "$TMP"
-chown -R root:root "$APP_DIR"
+if [ "$RELEASE" = 1 ]; then
+  echo "==> $APP_DIR/current exists: the app is deployed by ha-deploy, so $APP_DIR is left as it is"
+  PAYLOAD="$TMP/lunch"   # only the backup job is installed from it
+else
+  echo "==> Unpacking app"
+  rm -rf "$APP_DIR.new" && mv "$TMP/lunch" "$APP_DIR.new"
+  rm -rf "$APP_DIR.old"; [ -d "$APP_DIR" ] && mv "$APP_DIR" "$APP_DIR.old"
+  mv "$APP_DIR.new" "$APP_DIR"; rm -rf "$APP_DIR.old"
+  chown -R root:root "$APP_DIR"
+  chmod 755 "$APP_DIR"   # ha-deploy refuses a destination that is not root's, or that others can write
+  PAYLOAD="$APP_DIR"
+fi
 chown -R "$SVC_USER:$SVC_USER" "$DATA_DIR"
 chmod 750 "$DATA_DIR"
 
@@ -117,36 +137,24 @@ elif [ -f "$OPS_CONF" ] && ! grep -q '|lunch"\?[[:space:]]*$' "$OPS_CONF"; then
 fi
 
 # ---------------------------------------------------------------- service
-cat > /etc/init.d/lunch <<'EOF'
-#!/sbin/openrc-run
-name="lunch"
-description="Where to Eat (lunch list)"
-: ${PORT:=8769}
-: ${DATA_DIR:=/var/lib/lunch}
-export HOME=/var/lib/lunch  # newer gunicorn keeps a small control socket under $HOME
-export PORT DATA_DIR CF_TEAM_DOMAIN CF_AUD ADMIN_EMAILS LAN_EDIT PUBLIC_VIEW AREAS CHEAP_UNDER ANTHROPIC_API_KEY ANTHROPIC_MODEL HOMETOWN_FEED_TOKEN
-supervisor="supervise-daemon"
-respawn_delay=5
-respawn_max=10
-respawn_period=600
-command="/usr/bin/gunicorn"
-command_args="--preload --workers 2 --threads 4 --timeout 180 --bind 0.0.0.0:${PORT} --chdir /opt/lunch --access-logfile /var/log/lunch.log --error-logfile /var/log/lunch.log app:app"
-command_user="lunch"
-depend() { need net; after firewall; }
-start_pre() { checkpath -f -o lunch /var/log/lunch.log; }
-EOF
-chmod +x /etc/init.d/lunch
+# The tracked init script (deploy/lunch.initd). Under release mode ha-deploy installs it from
+# the release, so it is not replaced here.
+[ "$RELEASE" = 1 ] || install -m 755 "$APP_DIR/deploy/lunch.initd" /etc/init.d/lunch
 
 # ---------------------------------------------------------------- backups
 echo "==> Installing nightly backup"
 mkdir -p /etc/periodic/daily
-install -m 755 "$APP_DIR/ops/lunch-backup" /etc/periodic/daily/lunch-backup
+install -m 755 "$PAYLOAD/ops/lunch-backup" /etc/periodic/daily/lunch-backup
 rc-update add crond default >/dev/null 2>&1 || true
 rc-service crond start >/dev/null 2>&1 || true
 
-echo "==> Starting service"
 rc-update add lunch default >/dev/null 2>&1 || true
-rc-service lunch start
+if [ "$RELEASE" = 1 ]; then
+  echo "==> Not restarting: the service keeps running the release ha-deploy put in $APP_DIR/current"
+else
+  echo "==> Starting service"
+  rc-service lunch start
+fi
 i=0
 until wget -qO- "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; do
   i=$((i+1)); [ $i -gt 25 ] && { echo "Service didn't come up; see /var/log/lunch.log"; tail -n 20 /var/log/lunch.log; exit 1; }
@@ -158,6 +166,7 @@ echo "==> Taking a first backup"
 
 IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)
 echo
+[ "$RELEASE" = 1 ] && echo "Where to Eat is deployed by ha-deploy ($APP_DIR/current -> $(readlink "$APP_DIR/current")): this run only added missing settings and the backup job. Upgrades come from merges to main."
 echo "Where to Eat is running:  http://$IP:$PORT/        (editing on the LAN: http://$IP:$PORT/admin)"
 echo "Health: $(wget -qO- http://127.0.0.1:$PORT/healthz | tr -d '\n ')"
 [ -n "${ADDED:-}" ] && echo "New settings added:${ADDED}"

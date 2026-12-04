@@ -274,6 +274,27 @@ def test_exports_and_health(c):
     assert [a["name"] for a in f["areas"]][:2] == ["Concord", "San Francisco"]
 
 
+def test_healthz_commit(c, tmp_path, monkeypatch):
+    """/healthz reports the first line of COMMIT beside app.py, read on every request."""
+    monkeypatch.setattr(A, "APP_DIR", tmp_path)
+    h = c.get("/healthz").get_json()
+    assert h["ok"] is True and isinstance(h["places"], int)   # the existing keys stay
+    assert "commit" in h and h["commit"] is None              # no COMMIT file
+    a, b = "0123456789abcdef0123456789abcdef01234567", "f" * 40
+    (tmp_path / "COMMIT").write_text(f"{a}\nexample/where-to-eat\n")
+    assert c.get("/healthz").get_json()["commit"] == a
+    (tmp_path / "COMMIT").write_text(f"{b}\nexample/where-to-eat\n")   # a deploy: no restart needed
+    assert c.get("/healthz").get_json()["commit"] == b
+    for bad in ("", "\n", "abc1234\n", a[:39] + "\n", a + "0\n", a.upper() + "\n", "g" * 40 + "\n",
+                f"example/where-to-eat\n{a}\n", "\xff\xfe\n"):
+        (tmp_path / "COMMIT").write_bytes(bad.encode("latin-1"))
+        assert c.get("/healthz").get_json()["commit"] is None, bad
+    # no login, as before: also through Cloudflare without a JWT
+    (tmp_path / "COMMIT").write_text(a + "\n")
+    r = c.get("/healthz", headers={"Cf-Ray": "x"})
+    assert r.status_code == 200 and r.get_json()["commit"] == a
+
+
 def test_osm_search_filters_food_and_bounds_to_area(c, monkeypatch):
     add_place(c, name="Known Pho", address=None, lat=37.9701, lng=-122.0402, items=[])
     seen = {}

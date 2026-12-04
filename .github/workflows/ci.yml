@@ -34,4 +34,18 @@ jobs:
         python -m pytest -q tests
         node --check static/app.js
         node --check static/sw.js
-        sh -n ops/lunch-backup installer/build.sh installer/setup-head.sh
+        sh -n ops/lunch-backup installer/build.sh installer/setup-head.sh deploy/build.sh deploy/rehearse.sh deploy/lunch.initd
+
+  # Continuous deployment (deploy/app.toml): a real ha-deploy adopts this commit over a plain install,
+  # deploys a second commit, and rolls back one that cannot start, in a container of the deploy host's
+  # Alpine release: deploy/rehearse.sh. The deployer only deploys commits whose checks passed, so this
+  # job is what keeps a broken build script, init script, or installer off the host.
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Rehearse adopt, deploy, and rollback
+      run: docker run --rm -v "$PWD:/src:ro" alpine:3.24 sh /src/deploy/rehearse.sh
