@@ -135,10 +135,14 @@ rc-service lunch start
 
 ## Development
 ```sh
-pip install flask pillow pyjwt cryptography pytest
+pip install -r requirements-dev.txt
 python3 app.py                      # http://localhost:8769/admin, data in ./data
-python3 -m pytest -q tests
 ```
+Every change has to pass the verification gate, which CI also runs on each pull request:
+```sh
+python -m pytest -q tests && node --check static/app.js && node --check static/sw.js && sh -n ops/lunch-backup installer/build.sh installer/setup-head.sh
+```
+Rules for agents and contributors are in `AGENTS.md`.
 
 ## Look and feel
 Styled with my **Graphite Red** design system:
